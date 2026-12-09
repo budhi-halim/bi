@@ -11,21 +11,24 @@ on:
     - cron: '0 3 * * 6'
 
 permissions:
-  contents: write
-  pages: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: bi-data
   cancel-in-progress: false
 
 jobs:
-  publish:
+  build:
+    name: Refresh, validate and package
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      contents: write
+    outputs:
+      artifact_name: ${{ steps.snapshot.outputs.artifact_name }}
+      artifact_id: ${{ steps.upload.outputs.artifact_id }}
+      snapshot_sha: ${{ steps.snapshot.outputs.snapshot_sha }}
+      data_sha256: ${{ steps.snapshot.outputs.data_sha256 }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -72,7 +75,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bi-qa
+          name: bi-qa-${{ github.run_attempt }}
           path: qa-results/
           retention-days: 7
       - name: Prepare website
@@ -80,25 +83,163 @@ jobs:
           mkdir -p _site
           cp index.html .nojekyll _site/
           cp -R docs _site/docs
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
-      - name: Upload website
-        uses: actions/upload-pages-artifact@v4
+      - name: Record the exact source and artifact identity
+        id: snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "snapshot_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=github-pages-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "data_sha256=$(sha256sum "_site/docs/data/bi.json" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Upload static website
+        id: upload
+        uses: actions/upload-pages-artifact@v5
         with:
+          name: ${{ steps.snapshot.outputs.artifact_name }}
           path: _site
-      - name: Publish website
+          retention-days: 7
+
+  # Separate deployment from data refresh, tests and the artifact upload.
+  # Re-run failed jobs to retry deployment without fetching or committing data again.
+  deploy:
+    name: Deploy verified snapshot
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v6
+      - name: Check Pages publishing source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          if source=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq '.build_type // "unknown"'); then
+            echo "Pages build type: $source"
+            if [[ "$source" == legacy ]]; then
+              echo "::warning::Pages also uses branch publishing. Set Settings > Pages > Source to GitHub Actions to avoid overlapping deployments."
+            fi
+          else
+            echo "::warning::Could not inspect the Pages publishing source."
+          fi
+      # Check the current-run Actions artifact service, not just the upload result.
+      # Do not start a Pages deployment until the artifact can actually be downloaded.
+      - name: Verify Pages artifact is readable (1/4)
+        id: artifact_1
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: ${{ runner.temp }}/pages-probe-1
+      - name: Wait before artifact retry 1
+        if: steps.artifact_1.outcome == 'failure'
+        run: sleep 15
+      - name: Verify Pages artifact is readable (2/4)
+        id: artifact_2
+        if: steps.artifact_1.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: ${{ runner.temp }}/pages-probe-2
+      - name: Wait before artifact retry 2
+        if: steps.artifact_2.outcome == 'failure'
+        run: sleep 45
+      - name: Verify Pages artifact is readable (3/4)
+        id: artifact_3
+        if: steps.artifact_2.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: ${{ runner.temp }}/pages-probe-3
+      - name: Wait before artifact retry 3
+        if: steps.artifact_3.outcome == 'failure'
+        run: sleep 90
+      - name: Verify Pages artifact is readable (4/4)
+        id: artifact_4
+        if: steps.artifact_3.outcome == 'failure'
+        timeout-minutes: 2
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: ${{ runner.temp }}/pages-probe-4
+      - name: Require the verified artifact
+        env:
+          PROBE_ROOT: ${{ runner.temp }}
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::Missing uploaded artifact ID"; exit 1; }
+          for attempt in 1 2 3 4; do
+            if [[ -s "$PROBE_ROOT/pages-probe-$attempt/artifact.tar" ]]; then
+              echo "Pages artifact $ARTIFACT_ID is readable."
+              exit 0
+            fi
+          done
+          echo "::error::Pages artifact was not readable after bounded retries."
+          exit 1
+      - name: Refuse to deploy a superseded snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SNAPSHOT_SHA: ${{ needs.build.outputs.snapshot_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SNAPSHOT_SHA" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::Missing snapshot revision"; exit 1; }
+          head=""
+          for delay in 0 5 15; do
+            sleep "$delay"
+            if head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq '.object.sha'); then
+              break
+            fi
+          done
+          if [[ "$head" != "$SNAPSHOT_SHA" ]]; then
+            echo "::error::Snapshot is superseded or the branch head could not be confirmed. Start a fresh workflow run instead of redeploying old data."
+            exit 1
+          fi
+      - name: Publish verified website
         id: deployment
-        uses: actions/deploy-pages@v4
-      - name: Check public website and data
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ needs.build.outputs.artifact_name }}
+      - name: Verify the exact published snapshot
         env:
           SITE_URL: ${{ steps.deployment.outputs.page_url }}
+          EXPECTED_HASH: ${{ needs.build.outputs.data_sha256 }}
+        shell: bash
         run: |
-          node --input-type=module <<'JS'
-          const url = process.env.SITE_URL;
-          const page = await fetch(new URL('docs/', url));
-          if (!page.ok || !(await page.text()).includes('latestMid')) throw new Error('Published dashboard is unavailable');
-          const response = await fetch(new URL('docs/data/bi.json', url));
-          const data = await response.json();
-          if (!response.ok || !data.history_initialized || !data.rows.length) throw new Error('Published source data is unavailable');
-          console.log('Verified published dashboard:', url, 'latest:', data.rows.at(-1));
-          JS
+          set -euo pipefail
+          [[ "$SITE_URL" == https://* && "$EXPECTED_HASH" =~ ^[a-f0-9]{64}$ ]] || { echo "::error::Missing deployment URL or snapshot checksum"; exit 1; }
+          base="${SITE_URL%/}/"
+          temp=$(mktemp -d)
+          trap 'rm -rf "$temp"' EXIT
+          attempt=0
+          for delay in 0 5 10 20 30 45 60; do
+            sleep "$delay"
+            attempt=$((attempt + 1))
+            cache_key="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$attempt"
+            if curl --fail --silent --show-error --location --max-time 20 -H 'Cache-Control: no-cache' "${base}docs/?verify=$cache_key" -o "$temp/page.html" \
+              && grep -q 'latestMid' "$temp/page.html" \
+              && curl --fail --silent --show-error --location --max-time 20 -H 'Cache-Control: no-cache' "${base}docs/data/bi.json?verify=$cache_key" -o "$temp/data.json" \
+              && [[ "$(sha256sum "$temp/data.json" | cut -d ' ' -f1)" == "$EXPECTED_HASH" ]] \
+              && jq -e '.history_initialized == true and (.rows | length > 0)' "$temp/data.json" > /dev/null; then
+              echo "Published dashboard and exact verified data snapshot are available."
+              exit 0
+            fi
+            echo "Published snapshot not yet visible (attempt $attempt/7)."
+          done
+          echo "::error::Deployment completed but the expected dashboard/data could not be verified."
+          exit 1
